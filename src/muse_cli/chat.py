@@ -15,7 +15,8 @@ try:
 except ImportError:
     readline = None
 
-from .cli import CONFIG_DIR, build_parser, cmd_auth_export, connect, fmt_event, load_config, start_session
+from . import accounts
+from .cli import CONFIG_DIR, account_file, build_parser, cmd_auth_export, connect, fmt_event, load_config, start_session
 from .gateway import AuthError, GatewayError
 
 WAIT = 300   # seconds to wait for the first reply
@@ -30,21 +31,21 @@ HELP = """Commands:
   /main           switch to your main chat
   /new [title]    start a new conversation
   /history [N]    read the last N messages here (default 10)
-  /login          save your muse.ai login from Chrome again (same as `muse-cli auth export`)
+  /login          save your muse.ai login from the configured browser again (same as `muse-cli auth export`)
   /<command>      run any muse-cli command (/status, /goals, /ideas, /files, etc.)
   /exit           quit (Ctrl+C works too)"""
 
 
 def load_state():
     try:
-        return json.load(open(STATE))
+        with open(account_file("chat.json", STATE), encoding="utf-8") as fh:
+            return json.load(fh)
     except (OSError, ValueError):
         return {"session_id": None, "title": "main chat"}
 
 
 def save_state(st):
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    json.dump(st, open(STATE, "w"), indent=2)
+    accounts.private_write(account_file("chat.json", STATE), json.dumps(st, indent=2))
 
 
 def is_not_found(err):
@@ -283,7 +284,7 @@ def start():
 def cmd_chat(_args):
     if readline is not None:
         try:
-            readline.read_history_file(HISTFILE)
+            readline.read_history_file(account_file("chat_history", HISTFILE))
         except OSError:
             pass
     chat = start()
@@ -329,9 +330,12 @@ def cmd_chat(_args):
     finally:
         if readline is not None:
             try:
-                os.makedirs(CONFIG_DIR, exist_ok=True)
+                path = account_file("chat_history", HISTFILE)
+                os.makedirs(os.path.dirname(path), exist_ok=True, mode=0o700)
                 readline.set_history_length(1000)
-                readline.write_history_file(HISTFILE)
+                fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+                os.close(fd)
+                readline.write_history_file(path)
             except OSError:
                 pass
         chat.gw.close()

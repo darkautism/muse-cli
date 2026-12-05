@@ -12,6 +12,8 @@ Nothing here needs Node.js or a debugging port, and the browser can stay closed.
 """
 import ctypes
 import glob
+import json
+from pathlib import Path
 import hashlib
 import os
 import shutil
@@ -101,6 +103,58 @@ def _firefox_expires(expiry):
     return int(expiry / 1000 if expiry > 1e11 else expiry or 0)
 
 
+def firefox_profiles():
+    return sorted({str(Path(root, "cookies.sqlite").parent.resolve())
+                   for base in firefox_roots()
+                   for root in glob.glob(os.path.join(glob.escape(base), "*"))
+                   if Path(root, "cookies.sqlite").is_file()})
+
+
+def firefox_containers(profile):
+    try:
+        data = json.loads(Path(profile, "containers.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    return {int(item["userContextId"]): item.get("name", str(item["userContextId"]))
+            for item in data.get("identities", []) if item.get("public", True)
+            and "userContextId" in item}
+
+
+def select_firefox_profile(selector=None):
+    if selector and Path(selector).expanduser().is_dir():
+        profile = str(Path(selector).expanduser().resolve())
+        if Path(profile, "cookies.sqlite").is_file():
+            return profile
+    hits = [p for p in firefox_profiles() if selector is None or Path(p).name == selector]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        raise BrowserCookieError("Firefox profile not found; try `muse-cli ls firefox`")
+    raise BrowserCookieError("select a Firefox profile with --firefox-profile; see `muse-cli ls firefox`")
+
+
+def read_firefox_account(profile, selector):
+    containers = firefox_containers(profile)
+    if selector is None or selector == "0":
+        cid = 0
+    elif str(selector).isascii() and str(selector).isdigit():
+        cid = int(selector)
+    else:
+        hits = [cid for cid, name in containers.items() if name == selector]
+        if len(hits) != 1:
+            raise BrowserCookieError("ambiguous or unknown container; use its ID from `muse-cli ls firefox`")
+        cid = hits[0]
+    attrs = f"^userContextId={cid}" if cid else ""
+    rows = _muse_rows(os.path.join(profile, "cookies.sqlite"),
+                      FIREFOX_SQL.replace("originAttributes = ''", "originAttributes = ?"), (attrs,))
+    now = time.time()
+    jar = [{"name": name, "domain": domain, "path": path or "/", "secure": bool(secure),
+            "expires": _firefox_expires(expiry), "value": value or ""}
+           for domain, name, path, secure, expiry, value in rows
+           if not _firefox_expires(expiry) or _firefox_expires(expiry) > now]
+    return jar, f"Firefox ({Path(profile).name}, container {cid})", cid
+
+
 def read_firefox_cookies():
     """(jar, source) from the Firefox profile with the newest muse.ai login."""
     paths = sorted(p for root in firefox_roots()
@@ -129,7 +183,7 @@ def read_firefox_cookies():
     raise BrowserCookieError("no muse.ai login (hatch_sess) in Firefox")
 
 
-def _muse_rows(path, sql=CHROMIUM_SQL):
+def _muse_rows(path, sql=CHROMIUM_SQL, params=()):
     """muse.ai rows from a copy of the database (the browser locks the original)."""
     paths = [path, path + "-wal", path + "-journal"]
     try:
@@ -149,7 +203,7 @@ def _muse_rows(path, sql=CHROMIUM_SQL):
                     continue
                 db = sqlite3.connect(copy)
                 try:
-                    return db.execute(sql).fetchall()
+                    return db.execute(sql, params).fetchall()
                 finally:
                     db.close()
     except (OSError, sqlite3.Error) as e:

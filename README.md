@@ -414,3 +414,56 @@ MIT. See [LICENSE](https://github.com/nikships/muse-cli/blob/main/LICENSE).
 [![Star History Chart](https://api.star-history.com/svg?repos=nikships/muse-cli&type=Date)](https://star-history.com/#nikships/muse-cli&Date)
 
 </div>
+
+## Use multiple Muse accounts (Firefox profiles or containers)
+
+Log into your own Muse account in each Firefox profile or container first.
+Each named account keeps separate login cookies, short-lived tokens, CLI node
+identity, current conversation and terminal history. Open one terminal per
+account to use them concurrently. A missing or expired login never falls back
+to another account.
+
+```sh
+muse-cli ls firefox
+muse-cli --account personal auth export --firefox-profile default-release --container 0
+muse-cli --account work auth export --firefox-profile default-release --container 3
+muse-cli ls account
+
+muse-cli --account personal chat
+muse-cli --account work chat
+# Non-interactive sends, replies and listening use the same account scope:
+muse-cli --account work send "Hello"
+muse-cli --account work watch
+```
+
+Use the profile path printed by `ls firefox` when the short name is ambiguous.
+`--container` also takes an exact name, or `0` for non-container tabs. After the
+first import, `muse-cli --account work auth export` refreshes the same binding.
+`MUSE_CLI_ACCOUNT=work` selects the account for successive commands; without this
+setting or a flag, the old single-account configuration still works.
+`--account default` explicitly selects that old configuration.
+
+### Proxy
+
+Import copies the selected Firefox profile's manual SOCKS settings by default,
+including its SOCKS version and remote-DNS preference. A manual HTTPS proxy
+is also supported if no SOCKS server is set. Explicit Firefox "No proxy" is
+copied as direct. Firefox's OS, PAC, and auto-detect modes cannot be copied
+as a fixed address; set an explicit proxy (or explicitly choose direct).
+Firefox profiles can each have their own proxy. Containers in the same profile
+share its browser settings; override individual CLI accounts as needed.
+
+```sh
+muse-cli account proxy work socks5h://127.0.0.1:1080
+muse-cli account proxy work firefox   # re-copy the bound profile's preferences
+muse-cli --account work --proxy socks5h://127.0.0.1:2080 status
+```
+
+`socks5h` resolves destination names at the proxy. All Muse HTTPS calls and
+the WebSocket carrying sends, replies and subscriptions use that proxy. An
+explicit proxy takes precedence over environment proxy and bypass lists; a
+failed proxy does not fall back to direct. For a proxy with credentials, use
+`MUSE_CLI_PROXY` via a private environment rather than putting the URL into
+shell history. A proxy supplied during `auth export` becomes the account's
+saved setting. Account files are local; treat the config directory as private
+and never share it.

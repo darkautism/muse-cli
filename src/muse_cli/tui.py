@@ -194,7 +194,13 @@ def offer_bun_install():
 
 
 def run_app(bun, directory, demo, update_check=None):
+    from . import cli
     env = dict(os.environ, MUSE_CLI_PYTHON=sys.executable)
+    for name, value in (("MUSE_CLI_ACCOUNT", cli.ACTIVE_ACCOUNT), ("MUSE_CLI_PROXY", cli.PROXY_OVERRIDE)):
+        if value:
+            env[name] = value
+        else:
+            env.pop(name, None)
     env.pop("MUSE_CLI_UPDATE_AVAILABLE", None)
     latest = available_update(update_check, timeout=2)
     if latest:

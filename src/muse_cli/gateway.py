@@ -102,20 +102,36 @@ def _hatch_headers(cookies, access_token=None):
     return h
 
 
-def fetch_access_token(cookies):
-    r = rq.post("https://muse.ai/api/auth/check", headers=_hatch_headers(cookies),
-                data=b"", impersonate="chrome", timeout=20)
+def _proxy_options(proxy):
+    if proxy is None:
+        return {}
+    # Explicit settings take precedence over environment proxies and NO_PROXY.
+    return {CurlOpt.PROXY: "" if proxy == "direct" else proxy, CurlOpt.NOPROXY: ""}
+
+
+def _http(method, url, proxy=None, **kwargs):
+    try:
+        if proxy is not None:
+            kwargs["curl_options"] = _proxy_options(proxy)
+        return getattr(rq, method)(url, **kwargs)
+    except CurlError as e:
+        raise AuthError(f"Muse HTTPS connection failed (curl error {e.code}).") from None
+
+
+def fetch_access_token(cookies, *, proxy=None):
+    r = _http("post", "https://muse.ai/api/auth/check", headers=_hatch_headers(cookies),
+                data=b"", impersonate="chrome", timeout=20, proxy=proxy)
     if r.status_code != 200:
         raise AuthError(f"auth/check -> {r.status_code} {r.text[:120]} (cookies expired? re-export)")
     return r.json()["access_token"]
 
 
-def fetch_hatch_token(cookies, access_token, vm_id):
-    r = rq.post(
+def fetch_hatch_token(cookies, access_token, vm_id, *, proxy=None):
+    r = _http("post",
         "https://muse.ai/api/hatch/token",
         headers=_hatch_headers(cookies, access_token),
         json={"vmAddress": f"wss://{vm_id}.metaaivm.com/", "vmName": vm_id},
-        impersonate="chrome", timeout=20,
+        impersonate="chrome", timeout=20, proxy=proxy,
     )
     if r.status_code != 200:
         raise AuthError(f"hatch/token -> {r.status_code} {r.text[:160]}")
@@ -160,10 +176,10 @@ def load_cookies(path):
     raise AuthError(f"could not parse cookies file {path}")
 
 
-def fetch_session_info(cookies):
+def fetch_session_info(cookies, *, proxy=None):
     """Discover the user's assigned personal VM (id + gateway URL)."""
-    r = rq.get("https://muse.ai/api/session", headers=_hatch_headers(cookies),
-               impersonate="chrome", timeout=20)
+    r = _http("get", "https://muse.ai/api/session", headers=_hatch_headers(cookies),
+               impersonate="chrome", timeout=20, proxy=proxy)
     if r.status_code != 200:
         raise AuthError(f"api/session -> {r.status_code} (cookies expired? re-export)")
     try:
@@ -179,15 +195,15 @@ def fetch_session_info(cookies):
     return info
 
 
-def wake_vm(cookies, access_token, vm_id, retry_count=0):
+def wake_vm(cookies, access_token, vm_id, retry_count=0, *, proxy=None):
     """Ask muse.ai to wake a sleeping personal VM."""
-    r = rq.post("https://muse.ai/api/hatch/vm/wake", headers=_hatch_headers(cookies, access_token),
+    r = _http("post", "https://muse.ai/api/hatch/vm/wake", headers=_hatch_headers(cookies, access_token),
                 json={"vm_id": vm_id, "retry_count": retry_count},
-                impersonate="chrome", timeout=15)
+                impersonate="chrome", timeout=15, proxy=proxy)
     return r.status_code, (r.json() if r.text else None)
 
 
-def _open_websocket(url, on_retry=None):
+def _open_websocket(url, on_retry=None, *, proxy=None):
     deadline = time.monotonic() + 20
     woke = False
     for delay in (2, 3, None):
@@ -203,9 +219,14 @@ def _open_websocket(url, on_retry=None):
         ws = WebSocket()
         try:
             ws.connect(url, impersonate="chrome", timeout=deadline - time.monotonic(),
-                       verify=True, curl_options={CurlOpt.HEADERFUNCTION: response_header})
+                       verify=True, curl_options={CurlOpt.HEADERFUNCTION: response_header,
+                                                  **_proxy_options(proxy)})
             return ws
         except CurlError as e:
+            try:
+                ws.close()
+            except CurlError:
+                pass
             if isinstance(e, rq.exceptions.Timeout) or e.code == CurlECode.OPERATION_TIMEDOUT:
                 raise TimeoutError("gateway connect timed out") from None
             if status in RETRYABLE_UPGRADE_STATUS:
@@ -233,18 +254,20 @@ def _open_websocket(url, on_retry=None):
 class Gateway:
     """One authenticated connection to the personal VM gateway."""
 
-    def __init__(self, cookies, vm_id=None, access_token=None, hatch_token=None):
+    def __init__(self, cookies, vm_id=None, access_token=None, hatch_token=None, *, proxy=None):
+        proxied = {"proxy": proxy} if proxy is not None else {}
         if vm_id is None:
-            vm_id = fetch_session_info(cookies)["vm_id"]
+            vm_id = fetch_session_info(cookies, **proxied)["vm_id"]
         self.vm_id = vm_id
-        access_token = access_token or fetch_access_token(cookies)
-        hatch_token = hatch_token or fetch_hatch_token(cookies, access_token, vm_id)
+        access_token = access_token or fetch_access_token(cookies, **proxied)
+        hatch_token = hatch_token or fetch_hatch_token(cookies, access_token, vm_id, **proxied)
         url = (f"wss://{GATEWAY_HOST}/v1/noise?vm_id={vm_id}"
                f"&auth_token={urllib.parse.quote(hatch_token, safe='')}")
         # verify=True is required: curl_cffi's WebSocket.connect defaults to
         # verify=None, which disables TLS certificate verification entirely.
         # A sleeping VM often answers HTTP 502 until /api/hatch/vm/wake is sent.
-        self.ws = _open_websocket(url, on_retry=lambda _st: wake_vm(cookies, access_token, vm_id))
+        self.ws = _open_websocket(url, on_retry=lambda _st: wake_vm(cookies, access_token, vm_id, **proxied),
+                                  **proxied)
         try:
             noise = NoiseConnection.from_name(b"Noise_XX_25519_AESGCM_SHA256")
             noise.set_as_initiator()

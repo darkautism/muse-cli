@@ -19,42 +19,108 @@ import tempfile
 import time
 import urllib.parse
 
-from . import __version__, browsers
+from . import __version__, accounts, browsers
 from .gateway import (Gateway, AuthError, GatewayError, RETRYABLE_UPGRADE_STATUS,
                       fetch_access_token, fetch_hatch_token, fetch_session_info, load_cookies)
 from .update import cmd_update, finish_update_check, start_update_check
 
-CONFIG_DIR = os.path.expanduser("~/.config/muse-cli")
+CONFIG_DIR = os.path.expanduser(os.environ.get("MUSE_CLI_HOME", "~/.config/muse-cli"))
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 COOKIES_FILE = os.path.join(CONFIG_DIR, "cookies.txt")
 TOKENS_FILE = os.path.join(CONFIG_DIR, "tokens.json")
+ACTIVE_ACCOUNT = os.environ.get("MUSE_CLI_ACCOUNT") or None
+PROXY_OVERRIDE = os.environ.get("MUSE_CLI_PROXY") or None
+
+
+def account_dir(name=None):
+    return os.path.join(CONFIG_DIR, "accounts", accounts.valid_name(name or ACTIVE_ACCOUNT))
+
+
+def account_file(name, legacy):
+    return os.path.join(account_dir(), name) if ACTIVE_ACCOUNT else legacy
+
+
+def proxy_kwargs(cfg):
+    if not PROXY_OVERRIDE and cfg.get("proxy_error"):
+        raise AuthError(cfg["proxy_error"] + "; use --proxy or account proxy")
+    proxy = PROXY_OVERRIDE or cfg.get("proxy")
+    if proxy:
+        return {"proxy": accounts.proxy_value(proxy)}
+    return {}
+
+
+def cmd_list(args):
+    from pathlib import Path
+    if args.what == "firefox":
+        out([{"profile": profile, "containers": [{"id": 0, "name": "Default"}] +
+              [{"id": cid, "name": name} for cid, name in browsers.firefox_containers(profile).items()]}
+             for profile in browsers.firefox_profiles()])
+        return
+    root = Path(CONFIG_DIR, "accounts")
+    rows = []
+    if Path(COOKIES_FILE).is_file():
+        rows.append({"account": "default", "login_saved": True, "proxy": "legacy"})
+    if root.is_dir():
+        for folder in sorted(root.iterdir()):
+            if not folder.is_dir() or not accounts.NAME.fullmatch(folder.name):
+                continue
+            try:
+                cfg = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            proxy = cfg.get("proxy")
+            rows.append({"account": folder.name, "login_saved": (folder / "cookies.txt").is_file(),
+                         "proxy": proxy.split(":", 1)[0] if proxy else "needs setup"})
+    out(rows)
+
+
+def cmd_account_proxy(args):
+    file = os.path.join(account_dir(args.name), "config.json")
+    if not os.path.isfile(file):
+        raise AuthError("account not found; run auth export first")
+    with open(file, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    if args.value == "firefox":
+        if not cfg.get("firefox"):
+            raise AuthError("this account has no bound Firefox profile; run auth export first")
+        cfg["proxy"] = accounts.firefox_proxy(cfg["firefox"]["profile"])
+    else:
+        cfg["proxy"] = accounts.proxy_value(args.value)
+    cfg.pop("proxy_error", None)
+    accounts.private_write(file, json.dumps(cfg, indent=2))
+    out({"account": accounts.valid_name(args.name), "proxy": cfg["proxy"].split(":", 1)[0]})
+
+
 TOKEN_TTL = 15 * 60  # seconds a cached gateway token is tried before refetching
 
 
 def load_config():
     import secrets
     cfg = {}
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE) as fh:
+    config_path = account_file("config.json", CONFIG_FILE)
+    if os.path.exists(config_path):
+        with open(config_path, encoding="utf-8") as fh:
             cfg = json.load(fh)
     changed = False
-    cfg.setdefault("cookies_file", COOKIES_FILE)
-    if "vm_id" not in cfg and os.environ.get("MUSE_VM_ID"):
+    if ACTIVE_ACCOUNT:
+        cfg["cookies_file"] = account_file("cookies.txt", COOKIES_FILE)
+    else:
+        cfg.setdefault("cookies_file", COOKIES_FILE)
+    if not ACTIVE_ACCOUNT and "vm_id" not in cfg and os.environ.get("MUSE_VM_ID"):
         cfg["vm_id"] = os.environ["MUSE_VM_ID"]
     if "node_id" not in cfg:
-        if os.environ.get("MUSE_NODE_ID"):
+        if not ACTIVE_ACCOUNT and os.environ.get("MUSE_NODE_ID"):
             cfg["node_id"] = os.environ["MUSE_NODE_ID"]
         else:
             cfg["node_id"] = secrets.token_hex(8)
             changed = True
     if changed:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(CONFIG_FILE, "w") as fh:
-            json.dump(cfg, fh, indent=2)
+        accounts.private_write(config_path, json.dumps(cfg, indent=2))
     return cfg
 
 
 def connect(cfg):
+    proxied = proxy_kwargs(cfg)
     if not os.path.exists(cfg["cookies_file"]):
         raise AuthError(
             f"no cookies at {cfg['cookies_file']}. Run `muse-cli auth export` "
@@ -70,7 +136,7 @@ def connect(cfg):
     cached = _cached_tokens(cookies)
     if cached and cfg.get("vm_id") in (None, cached["vm_id"]):
         try:
-            return Gateway(cookies, **cached)
+            return Gateway(cookies, **cached, **proxied)
         except TimeoutError:
             raise
         except GatewayError as e:
@@ -79,10 +145,10 @@ def connect(cfg):
         except Exception:
             pass
         _drop_tokens()
-    vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
-    access_token = fetch_access_token(cookies)
-    hatch_token = fetch_hatch_token(cookies, access_token, vm_id)
-    gw = Gateway(cookies, vm_id=vm_id, access_token=access_token, hatch_token=hatch_token)
+    vm_id = cfg.get("vm_id") or fetch_session_info(cookies, **proxied)["vm_id"]
+    access_token = fetch_access_token(cookies, **proxied)
+    hatch_token = fetch_hatch_token(cookies, access_token, vm_id, **proxied)
+    gw = Gateway(cookies, vm_id=vm_id, access_token=access_token, hatch_token=hatch_token, **proxied)
     _save_tokens(cookies, {"vm_id": vm_id, "access_token": access_token, "hatch_token": hatch_token})
     return gw
 
@@ -94,7 +160,7 @@ def _token_key(cookies):
 def _cached_tokens(cookies):
     """Tokens from an earlier run with the same cookies, if young enough."""
     try:
-        with open(TOKENS_FILE) as fh:
+        with open(account_file("tokens.json", TOKENS_FILE), encoding="utf-8") as fh:
             d = json.load(fh)
         if d["key"] == _token_key(cookies) and 0 <= time.time() - d["at"] < TOKEN_TTL:
             return {k: str(d[k]) for k in ("vm_id", "access_token", "hatch_token")}
@@ -104,28 +170,16 @@ def _cached_tokens(cookies):
 
 
 def _save_tokens(cookies, tokens):
-    # Same protection as cookies.txt: the tokens are a short-lived login.
     try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        tmp = TOKENS_FILE + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        # The mode above only applies when the tmp file is created. A tmp
-        # file left behind by a crashed run keeps its old mode, so enforce
-        # it on the open descriptor too.
-        try:
-            os.fchmod(fd, 0o600)
-        except (AttributeError, OSError):
-            pass
-        with os.fdopen(fd, "w") as fh:
-            json.dump(dict(tokens, key=_token_key(cookies), at=time.time()), fh)
-        os.replace(tmp, TOKENS_FILE)
+        accounts.private_write(account_file("tokens.json", TOKENS_FILE),
+                               json.dumps(dict(tokens, key=_token_key(cookies), at=time.time())))
     except OSError:
         pass
 
 
 def _drop_tokens():
     try:
-        os.remove(TOKENS_FILE)
+        os.remove(account_file("tokens.json", TOKENS_FILE))
     except OSError:
         pass
 
@@ -343,10 +397,29 @@ def _print_need_browser_login(err):
 
 
 def cmd_auth_export(args):
-    os.makedirs(CONFIG_DIR, exist_ok=True)
     choice = getattr(args, "browser", None) or "auto"
+    profile_selector = getattr(args, "firefox_profile", None)
+    container = getattr(args, "container", None)
+    if (isinstance(profile_selector, str) or isinstance(container, str)) and not ACTIVE_ACCOUNT:
+        raise AuthError("use --account NAME with a Firefox profile or container")
+    if ACTIVE_ACCOUNT and choice not in {"auto", "firefox"}:
+        raise AuthError("named account import uses Firefox profiles or containers")
+    destination = account_file("cookies.txt", COOKIES_FILE)
+    profile = None
     jar, source = None, "Chrome"
-    if choice != "agent-browser":
+    if ACTIVE_ACCOUNT:
+        previous = {}
+        path = account_file("config.json", CONFIG_FILE)
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                previous = json.load(fh).get("firefox", {})
+        try:
+            profile = browsers.select_firefox_profile(profile_selector or previous.get("profile"))
+            selector = container if container is not None else previous.get("container")
+            jar, source, cid = browsers.read_firefox_account(profile, selector)
+        except browsers.BrowserCookieError as e:
+            raise AuthError(str(e)) from None
+    elif choice != "agent-browser":
         print("Reading muse.ai cookies from your browser...", file=sys.stderr)
         try:
             jar, source = browsers.read_cookies(choice)
@@ -377,7 +450,7 @@ def cmd_auth_export(args):
         print("That cookie is set only after you log in at https://muse.ai/.", file=sys.stderr)
         print("Log in, leave the muse.ai tab open, and run `muse-cli auth export` again.",
               file=sys.stderr)
-        print(f"Left {COOKIES_FILE} unchanged.", file=sys.stderr)
+        print(f"Left {destination} unchanged.", file=sys.stderr)
         sys.exit(1)
     lines = ["# Netscape HTTP Cookie File"]
     for c in jar:
@@ -387,14 +460,30 @@ def cmd_auth_export(args):
             "TRUE" if c.get("secure") else "FALSE",
             str(int(c.get("expires", 0) or 0)), c["name"], c["value"],
         ]))
-    if os.path.exists(COOKIES_FILE):
-        os.replace(COOKIES_FILE, COOKIES_FILE + ".bak")
-    # Create the file at 0600 so the cookies are never readable by others,
-    # not even between the write and a later chmod.
-    fd = os.open(COOKIES_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write("\n".join(lines) + "\n")
-    print(f"saved {len(jar)} muse.ai cookies to {COOKIES_FILE}"
+    if profile is not None:
+        cfg = load_config()
+        binding = {"profile": profile, "container": cid}
+        if cfg.get("firefox") and cfg["firefox"] != binding:
+            raise AuthError("this name is already bound to another Firefox profile/container; use a new account name")
+        cfg["firefox"] = binding
+        cfg.pop("cookies_file", None)
+        if PROXY_OVERRIDE:
+            cfg["proxy"] = accounts.proxy_value(PROXY_OVERRIDE)
+            cfg.pop("proxy_error", None)
+        elif not cfg.get("proxy"):
+            try:
+                cfg["proxy"] = accounts.firefox_proxy(profile)
+                cfg.pop("proxy_error", None)
+            except ValueError as e:
+                cfg["proxy_error"] = str(e)
+                print(f"Saved login; proxy setup required: {e}", file=sys.stderr)
+        accounts.private_write(account_file("config.json", CONFIG_FILE), json.dumps(cfg, indent=2))
+    if not ACTIVE_ACCOUNT and os.path.exists(destination):
+        with open(destination, encoding="utf-8") as fh:
+            accounts.private_write(destination + ".bak", fh.read())
+    accounts.private_write(destination, "\n".join(lines) + "\n")
+    _drop_tokens()
+    print(f"saved {len(jar)} muse.ai cookies to {destination}"
           + (f" (from {source})" if source != "Chrome" else ""))
 
 
@@ -1162,9 +1251,10 @@ def cmd_wake(_args):
     cfg = load_config()
     from .gateway import fetch_access_token, fetch_session_info, wake_vm
     cookies = load_cookies(cfg["cookies_file"])
-    at = fetch_access_token(cookies)
-    vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
-    status, body = wake_vm(cookies, at, vm_id)
+    proxied = proxy_kwargs(cfg)
+    at = fetch_access_token(cookies, **proxied)
+    vm_id = cfg.get("vm_id") or fetch_session_info(cookies, **proxied)["vm_id"]
+    status, body = wake_vm(cookies, at, vm_id, **proxied)
     out({"status": status, "body": body})
 
 
@@ -1672,7 +1762,18 @@ def cmd_tui(args):
 def build_parser():
     ap = argparse.ArgumentParser(prog="muse-cli", description="CLI for your personal muse.ai agent")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    ap.add_argument("--account", "-a", help="select a named login; default selects the old single login")
+    ap.add_argument("--proxy", help="override the account proxy; SOCKS URL or direct (saved during auth export)")
     sub = ap.add_subparsers(dest="cmd")
+    listing = sub.add_parser("ls", help="list saved accounts or Firefox profiles/containers")
+    listing.add_argument("what", choices=["account", "accounts", "firefox"])
+    listing.set_defaults(fn=cmd_list)
+    account = sub.add_parser("account", help="configure a saved account")
+    ap_account = account.add_subparsers(dest="account_op", required=True)
+    p_proxy = ap_account.add_parser("proxy", help="save a proxy URL, direct, or re-copy firefox for one account")
+    p_proxy.add_argument("name")
+    p_proxy.add_argument("value")
+    p_proxy.set_defaults(fn=cmd_account_proxy)
 
     p = sub.add_parser("auth", help="auth helpers"); a = p.add_subparsers(dest="op", required=True)
     export_help = (
@@ -1718,6 +1819,8 @@ def build_parser():
                    choices=["auto", "firefox", *browsers.BROWSERS, "agent-browser"],
                    help="where to read the login (default: auto = Chromium browsers "
                         "on macOS, then Firefox, then agent-browser)")
+    p.add_argument("--firefox-profile", help="Firefox profile directory name or full path")
+    p.add_argument("--container", help="Firefox container ID or exact name; default is 0")
     p.set_defaults(fn=cmd_auth_export)
 
     sub.add_parser("chat", help="plain line-by-line chat (the default with no command "
@@ -1959,8 +2062,17 @@ def build_parser():
 
 
 def main(argv=None):
+    global ACTIVE_ACCOUNT, PROXY_OVERRIDE
     ap = build_parser()
     args = ap.parse_args(argv)
+    requested = args.account or os.environ.get("MUSE_CLI_ACCOUNT")
+    try:
+        ACTIVE_ACCOUNT = accounts.valid_name(requested) if requested and requested.lower() != "default" else None
+        PROXY_OVERRIDE = args.proxy or os.environ.get("MUSE_CLI_PROXY") or None
+        if PROXY_OVERRIDE:
+            accounts.proxy_value(PROXY_OVERRIDE)
+    except ValueError as e:
+        ap.error(str(e))
     if args.cmd is None:
         from . import tui
         bun = tui.should_open()
@@ -1970,7 +2082,7 @@ def main(argv=None):
             args.cmd, args.fn = "chat", _chat
     # A piped command prints JSON. The notice stays off unless both streams
     # are a terminal, and `update` is already doing the upgrade.
-    notice = None if args.cmd == "update" else start_update_check()
+    notice = None if args.cmd in {"update", "ls", "account", "auth"} or ACTIVE_ACCOUNT or PROXY_OVERRIDE else start_update_check()
     if args.cmd == "tui":
         args.update_check = notice
     try:
@@ -1988,6 +2100,9 @@ def main(argv=None):
         except TimeoutError as e:
             print(f"timeout: {e}", file=sys.stderr)
             sys.exit(4)
+        except ValueError as e:
+            print(f"configuration error: {e}", file=sys.stderr)
+            sys.exit(2)
         except BrokenPipeError:
             # The reader (`head`, `jq -e`) closed early. Point stdout at devnull
             # so the interpreter's exit-time flush does not raise again.
